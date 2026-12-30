@@ -15,7 +15,7 @@ G = 1.0
 SOFTENING = 0.001
 
 DEFAULT_DT = 0.002
-MIN_DT = 10e-6
+MIN_DT = 10e-6  # 0.00001
 MAX_DT = 1.0
 
 SUBSTEPS = 10
@@ -28,6 +28,7 @@ TRAIL_LENGTH = 300
 
 INITIAL_WIDTH = 900
 INITIAL_HEIGHT = 900
+FPS_LIMIT = 280
 
 MIN_VIEW = 2.2
 CAMERA_PADDING = 1.4
@@ -46,8 +47,7 @@ BODY_COLORS = (
     (255, 105, 150),
 )
 
-# Logical dimensions of the reset form. The form scales to the window.
-FORM_WIDTH = 640
+FORM_WIDTH = 800
 FORM_HEIGHT = 400
 
 
@@ -90,6 +90,7 @@ def kick_and_drift(
 ):
     i = wp.tid()
 
+    # Half velocity update, followed by a full position update.
     velocity = velocities[i] + 0.5 * dt * accelerations[i]
     positions[i] = positions[i] + dt * velocity
     velocities[i] = velocity
@@ -165,6 +166,7 @@ def update_camera(
     camera_view,
     frame_seconds,
 ):
+    """Follow the bodies, zooming out when necessary to fit them."""
     xy = np.asarray(points[:, :2], dtype=np.float64)
 
     if not np.isfinite(xy).all():
@@ -392,42 +394,44 @@ def draw_button(surface, rect, label, font, hovered=False):
 # -------------------------------------------------------------------
 
 class ResetForm:
-    def __init__(self, default_velocities, default_perturb, font, small_font):
+    def __init__(self, default_positions, default_velocities, font, small_font):
         self.font = font
         self.small_font = small_font
 
-        # Fields 0–8: velocity vectors. Field 9: perturbation.
+        # First 9 fields are positions; next 9 are velocities.
         self.values = [
-            f"{default_velocities[body, axis]:.9g}"
+            f"{default_positions[body, axis]:.9g}"
             for body in range(3)
             for axis in range(3)
         ]
-        self.values.append(f"{default_perturb:.9g}")
+        self.values.extend(
+            f"{default_velocities[body, axis]:.9g}"
+            for body in range(3)
+            for axis in range(3)
+        )
 
         self.active = 0
         self.cursor = len(self.values[0])
+        self.select_all = False
         self.error = ""
 
+        # Rectangles follow the same order as self.values.
         self.field_rects = []
 
-        for body in range(3):
-            for axis in range(3):
-                self.field_rects.append(
-                    pygame.Rect(
-                        145 + axis * 155,
-                        105 + body * 45,
-                        140,
-                        32,
+        for group in range(2):
+            for body in range(3):
+                for axis in range(3):
+                    x = 100 + group * 340 + axis * 110
+                    y = 110 + body * 48
+                    self.field_rects.append(
+                        pygame.Rect(x, y, 105, 32)
                     )
-                )
 
-        self.field_rects.append(pygame.Rect(335, 253, 140, 32))
-
-        self.apply_button = pygame.Rect(335, 335, 120, 40)
-        self.cancel_button = pygame.Rect(470, 335, 120, 40)
+        self.apply_button = pygame.Rect(495, 335, 120, 40)
+        self.cancel_button = pygame.Rect(630, 335, 120, 40)
 
     def form_geometry(self, screen_size):
-        """Return the form's screen rectangle and scale factor."""
+        """Return the scaled form rectangle and scale factor."""
         width, height = screen_size
 
         scale = min(
@@ -449,42 +453,40 @@ class ResetForm:
         return rect, scale
 
     def screen_to_form(self, screen_pos, screen_size):
-        rect, scale = self.form_geometry(screen_size)
+        rect, _ = self.form_geometry(screen_size)
 
         if not rect.collidepoint(screen_pos):
             return None
 
+        # Use the actual scaled dimensions for accurate mouse mapping.
         return (
-            (screen_pos[0] - rect.x) / scale,
-            (screen_pos[1] - rect.y) / scale,
+            (screen_pos[0] - rect.x) * FORM_WIDTH / rect.width,
+            (screen_pos[1] - rect.y) * FORM_HEIGHT / rect.height,
         )
 
     def validate(self):
-        """
-        Return a float32 velocity array, or None if input is invalid.
-
-        Perturbation is added to Blue's X velocity.
-        """
+        """Return position and velocity arrays, or None if invalid."""
         try:
             numbers = [float(value) for value in self.values]
-
-            if not all(math.isfinite(value) for value in numbers):
-                raise ValueError
-
-            velocities = np.array(numbers[:9], dtype=np.float64).reshape(3, 3)
-            perturb = numbers[9]
-            velocities[0, 0] += perturb
-
             float32_max = float(np.finfo(np.float32).max)
 
-            if (
-                not np.isfinite(velocities).all()
-                or np.any(np.abs(velocities) > float32_max)
-                or abs(perturb) > float32_max
+            if not all(
+                math.isfinite(value) and abs(value) <= float32_max
+                for value in numbers
             ):
                 raise ValueError
 
-            return velocities.astype(np.float32)
+            positions = np.array(
+                numbers[:9],
+                dtype=np.float32,
+            ).reshape(3, 3)
+
+            velocities = np.array(
+                numbers[9:],
+                dtype=np.float32,
+            ).reshape(3, 3)
+
+            return positions, velocities
 
         except (ValueError, OverflowError):
             self.error = "Enter finite numbers that fit in float32."
@@ -493,8 +495,8 @@ class ResetForm:
     def handle_event(self, event, screen_size):
         """
         Return:
-          ("apply", velocity_array) when submitted,
-          ("cancel", None) when cancelled,
+          ("apply", (positions, velocities)) on submit,
+          ("cancel", None) on cancel,
           or (None, None) otherwise.
         """
         if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
@@ -507,6 +509,7 @@ class ResetForm:
                 if rect.collidepoint(point):
                     self.active = i
                     self.cursor = len(self.values[i])
+                    self.select_all = False
                     self.error = ""
                     return None, None
 
@@ -532,38 +535,65 @@ class ResetForm:
                 direction = -1 if event.mod & pygame.KMOD_SHIFT else 1
                 self.active = (self.active + direction) % len(self.values)
                 self.cursor = len(self.values[self.active])
+                self.select_all = False
                 return None, None
 
             value = self.values[self.active]
 
-            if event.key == pygame.K_BACKSPACE:
-                if self.cursor > 0:
-                    value = value[: self.cursor - 1] + value[self.cursor :]
+            if event.key == pygame.K_a and event.mod & pygame.KMOD_CTRL:
+                self.select_all = True
+                self.cursor = len(value)
+
+            elif event.key == pygame.K_BACKSPACE:
+                if self.select_all:
+                    value = ""
+                    self.cursor = 0
+                elif self.cursor > 0:
+                    value = value[:self.cursor - 1] + value[self.cursor:]
                     self.cursor -= 1
+                self.select_all = False
 
             elif event.key == pygame.K_DELETE:
-                value = value[: self.cursor] + value[self.cursor + 1 :]
+                if self.select_all:
+                    value = ""
+                    self.cursor = 0
+                else:
+                    value = value[:self.cursor] + value[self.cursor + 1:]
+                self.select_all = False
 
             elif event.key == pygame.K_LEFT:
                 self.cursor = max(0, self.cursor - 1)
+                self.select_all = False
 
             elif event.key == pygame.K_RIGHT:
                 self.cursor = min(len(value), self.cursor + 1)
+                self.select_all = False
 
             elif event.key == pygame.K_HOME:
                 self.cursor = 0
+                self.select_all = False
 
             elif event.key == pygame.K_END:
                 self.cursor = len(value)
+                self.select_all = False
 
-            elif event.unicode and event.unicode in "0123456789eE+-.":
+            elif (
+                event.unicode
+                and len(event.unicode) == 1
+                and event.unicode in "0123456789eE+-."
+            ):
+                if self.select_all:
+                    value = ""
+                    self.cursor = 0
+                    self.select_all = False
+
                 if len(value) < 24:
                     value = (
-                        value[: self.cursor]
+                        value[:self.cursor]
                         + event.unicode
-                        + value[self.cursor :]
+                        + value[self.cursor:]
                     )
-                    self.cursor += len(event.unicode)
+                    self.cursor += 1
 
             self.values[self.active] = value
             self.error = ""
@@ -571,7 +601,6 @@ class ResetForm:
         return None, None
 
     def draw(self, screen):
-        # Dim the simulation behind the form.
         overlay = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
         overlay.fill((0, 0, 0, 175))
         screen.blit(overlay, (0, 0))
@@ -591,36 +620,40 @@ class ResetForm:
         form.blit(title, (25, 18))
 
         hint = self.small_font.render(
-            "Initial velocities — Tab moves between fields",
+            "Edit initial values. Tab: next field   Ctrl+A: select value",
             True,
             (200, 205, 220),
         )
         form.blit(hint, (25, 48))
 
-        for axis, name in enumerate(("X", "Y", "Z")):
-            text = self.small_font.render(name, True, TEXT_COLOR)
-            form.blit(text, (145 + axis * 155, 82))
+        position_title = self.small_font.render(
+            "Position", True, TEXT_COLOR
+        )
+        velocity_title = self.small_font.render(
+            "Velocity", True, TEXT_COLOR
+        )
+        form.blit(position_title, (100, 70))
+        form.blit(velocity_title, (440, 70))
+
+        for group in range(2):
+            for axis, name in enumerate(("X", "Y", "Z")):
+                label = self.small_font.render(name, True, TEXT_COLOR)
+                form.blit(label, (100 + group * 340 + axis * 110, 90))
 
         for body, name in enumerate(BODY_NAMES):
-            text = self.font.render(name, True, BODY_COLORS[body])
-            form.blit(text, (25, 110 + body * 45))
-
-        perturb_label = self.small_font.render(
-            "Perturbation added to Blue X:",
-            True,
-            TEXT_COLOR,
-        )
-        form.blit(perturb_label, (25, 260))
+            label = self.small_font.render(name, True, BODY_COLORS[body])
+            form.blit(label, (15, 118 + body * 48))
 
         for i, rect in enumerate(self.field_rects):
             active = i == self.active
 
-            pygame.draw.rect(
-                form,
-                (8, 12, 25),
-                rect,
-                border_radius=4,
+            field_color = (
+                (45, 75, 115)
+                if active and self.select_all
+                else (8, 12, 25)
             )
+
+            pygame.draw.rect(form, field_color, rect, border_radius=4)
             pygame.draw.rect(
                 form,
                 (100, 210, 255) if active else (100, 110, 135),
@@ -629,7 +662,6 @@ class ResetForm:
                 border_radius=4,
             )
 
-            # Clip long text to its field.
             old_clip = form.get_clip()
             form.set_clip(rect.inflate(-8, -4))
 
@@ -638,42 +670,48 @@ class ResetForm:
                 True,
                 (245, 245, 250),
             )
+
             text_x = rect.x + 7
             text_y = rect.y + (rect.height - text.get_height()) // 2
 
-            # Keep the cursor visible when the value is long.
-            prefix = self.values[i][: self.cursor] if active else ""
+            prefix = self.values[i][:self.cursor] if active else ""
             cursor_width = self.small_font.size(prefix)[0]
-            scroll = max(0, cursor_width - (rect.width - 16)) if active else 0
+            scroll = (
+                max(0, cursor_width - (rect.width - 16))
+                if active else 0
+            )
 
             form.blit(text, (text_x - scroll, text_y))
 
-            if active and (pygame.time.get_ticks() // 500) % 2 == 0:
+            if (
+                active
+                and not self.select_all
+                and (pygame.time.get_ticks() // 500) % 2 == 0
+            ):
                 cursor_x = text_x + cursor_width - scroll
                 pygame.draw.line(
                     form,
                     (255, 255, 255),
                     (cursor_x, rect.y + 6),
                     (cursor_x, rect.bottom - 6),
-                    1,
                 )
 
             form.set_clip(old_clip)
 
         if self.error:
-            error_text = self.small_font.render(
+            message = self.small_font.render(
                 self.error,
                 True,
                 (255, 140, 140),
             )
-            form.blit(error_text, (25, 302))
         else:
-            hint = self.small_font.render(
+            message = self.small_font.render(
                 "Enter: reset   |   Esc: cancel",
                 True,
                 (180, 190, 210),
             )
-            form.blit(hint, (25, 307))
+
+        form.blit(message, (25, 302))
 
         draw_button(form, self.apply_button, "Reset", self.font)
         draw_button(form, self.cancel_button, "Cancel", self.font)
@@ -699,39 +737,23 @@ def main():
         default=None,
         help="Warp device, such as cpu or cuda:0",
     )
-    parser.add_argument(
-        "--perturb",
-        type=float,
-        default=0.0,
-        help="Add this amount to the first body's X velocity",
-    )
     args = parser.parse_args()
-
-    float32_max = float(np.finfo(np.float32).max)
-    initial_blue_x = 0.466203685 + args.perturb
-
-    if (
-        not math.isfinite(args.perturb)
-        or abs(args.perturb) > float32_max
-        or not math.isfinite(initial_blue_x)
-        or abs(initial_blue_x) > float32_max
-    ):
-        parser.error("--perturb must produce a finite float32 velocity")
 
     wp.init()
     device = args.device or wp.get_preferred_device()
     print(f"Running on {device}. Press Escape to quit.")
 
-    initial_positions = np.array(
+    # Original figure-eight starting conditions.
+    # The reset form always opens with these defaults.
+    default_positions = np.array(
         [
             [-0.97000436,  0.24308753, 0.0],
             [ 0.97000436, -0.24308753, 0.0],
             [ 0.0,         0.0,        0.0],
         ],
-        dtype=np.float32,
+        dtype=np.float64,
     )
 
-    # The form always opens with these defaults.
     default_velocities = np.array(
         [
             [ 0.466203685,  0.43236573, 0.0],
@@ -741,12 +763,19 @@ def main():
         dtype=np.float64,
     )
 
-    starting_velocities = default_velocities.copy()
-    starting_velocities[0, 0] += args.perturb
-    starting_velocities = starting_velocities.astype(np.float32)
+    starting_positions = default_positions.astype(np.float32)
+    starting_velocities = default_velocities.astype(np.float32)
 
-    positions = wp.array(initial_positions, dtype=wp.vec3, device=device)
-    velocities = wp.array(starting_velocities, dtype=wp.vec3, device=device)
+    positions = wp.array(
+        starting_positions,
+        dtype=wp.vec3,
+        device=device,
+    )
+    velocities = wp.array(
+        starting_velocities,
+        dtype=wp.vec3,
+        device=device,
+    )
     masses = wp.array(
         np.ones(3, dtype=np.float32),
         dtype=float,
@@ -795,7 +824,7 @@ def main():
     camera_y = 0.0
     camera_view = MIN_VIEW
 
-    current_positions = initial_positions.copy()
+    current_positions = starting_positions.copy()
     reset_form = None
     running = True
 
@@ -837,10 +866,9 @@ def main():
                 ) = get_layout(width, height)
                 continue
 
-            # When the form is open, it receives keyboard and mouse
-            # input instead of the simulation controls.
+            # While the form is open, it receives the input.
             if reset_form is not None:
-                action, chosen_velocities = reset_form.handle_event(
+                action, chosen_values = reset_form.handle_event(
                     event,
                     screen.get_size(),
                 )
@@ -849,8 +877,10 @@ def main():
                     reset_form = None
 
                 elif action == "apply":
+                    chosen_positions, chosen_velocities = chosen_values
+
                     positions = wp.array(
-                        initial_positions,
+                        chosen_positions,
                         dtype=wp.vec3,
                         device=device,
                     )
@@ -871,7 +901,7 @@ def main():
                     for trail in trails:
                         trail.clear()
 
-                    current_positions = initial_positions.copy()
+                    current_positions = chosen_positions.copy()
                     update_accelerations()
                     reset_form = None
 
@@ -888,8 +918,8 @@ def main():
                     if reset_button.collidepoint(event.pos):
                         dragging_slider = False
                         reset_form = ResetForm(
+                            default_positions,
                             default_velocities,
-                            args.perturb,
                             font,
                             small_font,
                         )
@@ -1116,12 +1146,12 @@ def main():
         )
         screen.blit(time_label, (25, max(105, height - 80)))
 
-        # Draw the form last, on top of everything else.
+        # Draw the reset form on top of everything else.
         if reset_form is not None:
             reset_form.draw(screen)
 
         pygame.display.flip()
-        clock.tick(280)
+        clock.tick(FPS_LIMIT)
 
         pygame.display.set_caption(
             f"Three-Body Dance | {clock.get_fps():.0f} FPS"
