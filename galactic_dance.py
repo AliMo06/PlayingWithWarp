@@ -11,7 +11,7 @@ import warp as wp
 CORE_ORBIT_RADIUS = 3.0
 CORE_STRENGTH = 8.0
 SOFTENING = 0.35
-DT = 0.02
+DT = 0.00025
 SUBSTEPS = 3
 
 # Angular speed for two equal masses orbiting their common center.
